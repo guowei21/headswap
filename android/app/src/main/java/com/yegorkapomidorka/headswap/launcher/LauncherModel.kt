@@ -173,6 +173,10 @@ internal object LauncherModel {
     var foreignBroken: String? = null
     /** Экран ГУ, для которого собрана история. */
     var foreignDisplay = -1
+    /** Чужой лаунчер уже хотя бы раз доходил до READY: дальнейший сбой чиним перезапуском, без отката. */
+    var foreignStarted = false
+    /** Время последнего отправленного Back в чужом окне для защиты от спама ◀. */
+    var lastForeignBackAt = 0L
 
     /** Ключ «пакет/класс» приложения в окне приложения; null - ещё ни разу не открывали. */
     var appKey by mutableStateOf<String?>(null)

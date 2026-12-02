@@ -53,6 +53,9 @@ class DexUserService private constructor(private val context: Context,
         var touchDownTime = 0L
     }
 
+    private data class ChildPollTarget(val parentEpoch: Long, val child: ChildSession,
+        val access: DesktopRuntimeAccess, val displayId: Int, val seq: Int)
+
     private class ChildSession(val parentEpoch: Long, val surface: Surface, val token: IBinder,
         val death: IBinder.DeathRecipient, var width: Int, var height: Int, var density: Int) {
         var display: OwnedDisplay? = null
@@ -63,6 +66,7 @@ class DexUserService private constructor(private val context: Context,
         var launchedPackage: String? = null
         var taskStateAt = 0L
         var taskState = -1
+        var taskStateSeq = 0
     }
 
     override fun protocolVersion(): Int {
@@ -289,7 +293,7 @@ class DexUserService private constructor(private val context: Context,
                 checkNotNull(child.display).display.displayId, packageName, className)
             ensureChildActive(parent, child)
             child.launchedPackage = packageName
-            child.taskStateAt = 0L
+            invalidateChildTaskState(child)
         }
     }
 
@@ -327,9 +331,21 @@ class DexUserService private constructor(private val context: Context,
         }
     }
 
+    private fun invalidateChildTaskState(child: ChildSession) {
+        child.taskStateAt = 0L
+        child.taskStateSeq++
+    }
+
+    private fun snapshotChildPoll(childToken: IBinder, requirePackage: String? = null): ChildPollTarget? =
+        serialized(INPUT_TIMEOUT_MS, softTimeout = true) {
+            val (parent, child) = requireChild(childToken)
+            if (requirePackage != null && child.launchedPackage != requirePackage) return@serialized null
+            ChildPollTarget(parent.epoch, child, checkNotNull(runtime), checkNotNull(child.display).display.displayId, child.taskStateSeq)
+        }
+
     override fun injectChildBack(childToken: IBinder) {
         enforceClient()
-        serialized(INPUT_TIMEOUT_MS) {
+        serialized(INPUT_TIMEOUT_MS, softTimeout = true) {
             val (parent, child) = requireChild(childToken)
             val id = checkNotNull(child.display).display.displayId
             val down = SystemClock.uptimeMillis()
@@ -338,14 +354,14 @@ class DexUserService private constructor(private val context: Context,
                 checkNotNull(runtime).inject(KeyEvent(down, SystemClock.uptimeMillis(), action, KeyEvent.KEYCODE_BACK,
                     0, 0, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD), id)
             }
-            child.taskStateAt = 0L
+            invalidateChildTaskState(child)
         }
     }
 
     override fun injectChildKey(childToken: IBinder, keycode: Int) {
         enforceClient()
         require(keycode in CHILD_KEYS) { "Недопустимая клавиша окна" }
-        serialized(INPUT_TIMEOUT_MS) {
+        serialized(INPUT_TIMEOUT_MS, softTimeout = true) {
             val (parent, child) = requireChild(childToken)
             val id = checkNotNull(child.display).display.displayId
             val down = SystemClock.uptimeMillis()
@@ -354,6 +370,7 @@ class DexUserService private constructor(private val context: Context,
                 checkNotNull(runtime).inject(KeyEvent(down, SystemClock.uptimeMillis(), action, keycode,
                     0, 0, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD), id)
             }
+            invalidateChildTaskState(child)
         }
     }
 
@@ -368,36 +385,45 @@ class DexUserService private constructor(private val context: Context,
     override fun childTaskState(childToken: IBinder, packageName: String): Int {
         enforceClient()
         EmbeddedDisplayPolicy.requirePackage(packageName)
-        return serialized(INPUT_TIMEOUT_MS, softTimeout = true) {
-            val (_, child) = requireChild(childToken)
+        var cached = -1
+        val target = serialized(INPUT_TIMEOUT_MS, softTimeout = true) {
+            val (parent, child) = requireChild(childToken)
             // A fresh slot is empty. Packages not launched into this slot are absent;
             // do not query unrelated apps or any other display to answer this check.
-            if (child.launchedPackage != packageName) return@serialized 0
-            val now = SystemClock.uptimeMillis()
-            if (child.taskStateAt == 0L || now - child.taskStateAt >= 150) {
-                child.taskState = checkNotNull(runtime).childTaskState(checkNotNull(child.display).display.displayId, packageName)
-                child.taskStateAt = now
+            if (child.launchedPackage != packageName) {
+                cached = 0
+                return@serialized null
             }
-            child.taskState
+            val now = SystemClock.uptimeMillis()
+            if (child.taskStateAt != 0L && now - child.taskStateAt < 150) {
+                cached = child.taskState
+                return@serialized null
+            }
+            ChildPollTarget(parent.epoch, child, checkNotNull(runtime), checkNotNull(child.display).display.displayId, child.taskStateSeq)
+        } ?: return cached
+        val state = target.access.childTaskState(target.displayId, packageName)
+        handler.post {
+            val active = session
+            if (active != null && active.epoch == target.parentEpoch && active.children[childToken] === target.child &&
+                target.child.launchedPackage == packageName && target.child.taskStateSeq == target.seq) {
+                target.child.taskState = state
+                target.child.taskStateAt = SystemClock.uptimeMillis()
+            }
         }
+        return state
     }
 
     override fun childTaskPackages(childToken: IBinder): Array<String>? {
         enforceClient()
-        return serialized(INPUT_TIMEOUT_MS, softTimeout = true) {
-            val (_, child) = requireChild(childToken)
-            checkNotNull(runtime).childTaskPackages(checkNotNull(child.display).display.displayId)?.toTypedArray()
-        }
+        val target = checkNotNull(snapshotChildPoll(childToken))
+        return target.access.childTaskPackages(target.displayId)?.toTypedArray()
     }
 
     override fun childFullscreen(childToken: IBinder, packageName: String): Int {
         enforceClient()
         EmbeddedDisplayPolicy.requirePackage(packageName)
-        return serialized(INPUT_TIMEOUT_MS, softTimeout = true) {
-            val (_, child) = requireChild(childToken)
-            if (child.launchedPackage != packageName) return@serialized 0
-            checkNotNull(runtime).childFullscreen(checkNotNull(child.display).display.displayId, packageName)
-        }
+        val target = snapshotChildPoll(childToken, requirePackage = packageName) ?: return 0
+        return target.access.childFullscreen(target.displayId, packageName)
     }
 
     override fun childProducerLifetime(childToken: IBinder): IBinder {

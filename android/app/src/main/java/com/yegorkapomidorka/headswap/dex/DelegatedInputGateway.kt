@@ -211,41 +211,43 @@ internal class DelegatedInputGateway(context: Context) : IDelegatedInputGateway.
             "экран ${if (awake) "вкл" else "выкл"} через ${SystemClock.uptimeMillis() - start} мс", false)
     }
 
-    @Synchronized override fun childTaskState(displayId: Int, token: IBinder, packageName: String): Int {
+    /** Снимок условий перед медленным чтением задач, чтобы getRunningTasks не держал монитор шлюза. */
+    @Synchronized private fun requireChildPoll(displayId: Int, token: IBinder): Boolean {
         requireActive()
         check(registry.requireDisplay(displayId, token).parent != null) { "Ожидался экран виджета" }
         requireTrustedDisplay(displayId)
+        return DelegatedDesktopAccess.hasPermissions(context)
+    }
+
+    override fun childTaskState(displayId: Int, token: IBinder, packageName: String): Int {
         EmbeddedDisplayPolicy.requirePackage(packageName)
-        val permitted = DelegatedDesktopAccess.hasPermissions(context)
+        val permitted = requireChildPoll(displayId, token)
         return DelegatedDesktopPolicy.taskState(displayId, context.applicationInfo.uid / 100000, packageName, permitted, readTasks(permitted))
     }
 
     /** Пакеты задач дочернего экрана для «Недавних»: только этот экран и этот пользователь, null - не удалось узнать. */
-    @Synchronized override fun childTaskPackages(displayId: Int, token: IBinder): Array<String>? {
-        requireActive()
-        check(registry.requireDisplay(displayId, token).parent != null) { "Ожидался экран виджета" }
-        requireTrustedDisplay(displayId)
-        val permitted = DelegatedDesktopAccess.hasPermissions(context)
+    override fun childTaskPackages(displayId: Int, token: IBinder): Array<String>? {
+        val permitted = requireChildPoll(displayId, token)
         return DelegatedDesktopPolicy.childPackages(displayId, context.applicationInfo.uid / 100000, permitted, readTasks(permitted))
             ?.toTypedArray()
     }
 
     /** Приложение этого дочернего экрана в полноэкранном режиме: 1 да, 0 нет, -1 не удалось узнать. */
-    @Synchronized override fun childFullscreen(displayId: Int, token: IBinder, packageName: String): Int {
-        requireActive()
-        check(registry.requireDisplay(displayId, token).parent != null) { "Ожидался экран виджета" }
-        requireTrustedDisplay(displayId)
+    override fun childFullscreen(displayId: Int, token: IBinder, packageName: String): Int {
         EmbeddedDisplayPolicy.requirePackage(packageName)
-        val permitted = DelegatedDesktopAccess.hasPermissions(context)
+        val permitted = requireChildPoll(displayId, token)
         val tasks = readTasks(permitted)
         // сырое значение в лог при смене: по первому прогону на ГУ видно, отдаёт ли Android поле
         val raw = tasks?.firstOrNull { it.displayId == displayId }?.let { "${it.topPackage}:${it.visibleTypes}" }
-        if (raw != lastVisibleTypes) {
-            lastVisibleTypes = raw
-            AppLog.i("TASKS экран $displayId: requestedVisibleTypes $raw", false)
+        synchronized(taskDiagLock) {
+            if (raw != lastVisibleTypes) {
+                lastVisibleTypes = raw
+                AppLog.i("TASKS экран $displayId: requestedVisibleTypes $raw", false)
+            }
         }
         return DelegatedDesktopPolicy.fullscreen(displayId, context.applicationInfo.uid / 100000, packageName, permitted, tasks)
     }
+    private val taskDiagLock = Any()
     private var lastVisibleTypes: String? = null
 
     @Suppress("DEPRECATION")
@@ -275,8 +277,10 @@ internal class DelegatedInputGateway(context: Context) : IDelegatedInputGateway.
     /** Причина, по которой состояние задач определяется плохо: в лог один раз на каждую смену причины. */
     private var lastDiag: String? = null
     private fun diag(key: String, text: String) {
-        if (key == lastDiag) return
-        lastDiag = key
+        synchronized(taskDiagLock) {
+            if (key == lastDiag) return
+            lastDiag = key
+        }
         AppLog.i("TASKS $text", false)
     }
 

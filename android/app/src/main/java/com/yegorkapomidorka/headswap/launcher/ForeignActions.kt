@@ -29,6 +29,8 @@ internal object ForeignActions {
         if (changed) {
             model.foreignSeen = component
             model.foreignBroken = null // новый выбор: пробуем заново
+            model.foreignStarted = false
+            model.lastForeignBackAt = 0L
             model.recentsHistory = emptyList()
         }
         val ref = component?.let(AppRef::parse)
@@ -46,6 +48,8 @@ internal object ForeignActions {
         if (resolved != previous) {
             AppLog.i("LAUNCHER чужой лаунчер ${resolved.key} в окне над панелью навигации", false)
             model.foreign = resolved
+            model.foreignStarted = false
+            model.lastForeignBackAt = 0L
             model.areaRect = null // окно считается заново по новой раскладке
             model.area = Area.Home
             home()
@@ -82,11 +86,28 @@ internal object ForeignActions {
         } else EmbedHost.refresh(EmbedHost.app)
     }
 
+    /** Окно сообщило о готовности текущего компонента: запоминаем успешный старт для политики отката. */
+    fun onWindowReady(key: String) {
+        if (model.foreign?.key == key) model.foreignStarted = true
+    }
+
     /** Нажатие кнопки панели или аппаратный Back ГУ. */
     fun press(key: ForeignDesktop.NavKey) {
         AppLog.i("LAUNCHER панель: $key, недавние=${model.recentsOpen}, окно=${EmbedHost.app.pkg}", false)
         when (ForeignDesktop.press(key, model.recentsOpen)) {
-            ForeignDesktop.NavStep.BACK_IN_WINDOW -> EmbedHost.back(EmbedHost.app) { backClosed() }
+            ForeignDesktop.NavStep.BACK_IN_WINDOW -> {
+                val now = model.now()
+                if (ForeignDesktop.allowBack(
+                        now = now,
+                        lastBackAt = model.lastForeignBackAt,
+                        windowReady = EmbedHost.app.status == EmbedStatus.READY,
+                        backPending = EmbedHost.app.backAt != 0L,
+                    )
+                ) {
+                    model.lastForeignBackAt = now
+                    EmbedHost.back(EmbedHost.app) { backClosed() }
+                }
+            }
             ForeignDesktop.NavStep.CLOSE_RECENTS -> model.recentsOpen = false
             ForeignDesktop.NavStep.RAISE_LAUNCHER -> if (model.launchDebounce.allow(model.now())) home()
             ForeignDesktop.NavStep.OPEN_RECENTS -> openRecents()
@@ -109,7 +130,9 @@ internal object ForeignActions {
     /** Слот ушёл в FAILED: не стартовавший лаунчер заменяем нашим столом, неудачное приложение из «Недавних» - лаунчером. */
     fun windowFailed() {
         val ref = model.foreign ?: return
-        when (ForeignDesktop.afterWindowFailed(EmbedHost.app.pkg == ref.pkg)) {
+        val everStarted = model.foreignStarted
+        model.foreignStarted = false
+        when (ForeignDesktop.afterWindowFailed(EmbedHost.app.pkg == ref.pkg, everStarted)) {
             ForeignDesktop.Failed.FALLBACK -> {
                 AppLog.i("LAUNCHER чужой лаунчер ${ref.key} не стартовал (окно не открылось), показываю свой рабочий стол", false)
                 model.foreignBroken = ForeignDesktop.brokenKey(ref, model.foreignDisplay)
@@ -123,6 +146,8 @@ internal object ForeignActions {
     private fun leave(why: String) {
         AppLog.i("LAUNCHER выход из режима чужого лаунчера: $why", false)
         model.foreign = null
+        model.foreignStarted = false
+        model.lastForeignBackAt = 0L
         model.areaRect = null
         model.recentsOpen = false
         model.recents = null

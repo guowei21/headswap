@@ -1,0 +1,133 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: "APK build variant"
+        required: true
+        default: "release"
+        type: choice
+        options:
+          - release
+          - debug
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      BUILD_TYPE: ${{ github.event.inputs.build_type || 'release' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK 37 packages
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-37.0" "build-tools;37.0.0" "platform-tools"
+
+      - name: Fetch public AA head unit certificates
+        run: |
+          mkdir -p android/app/src/main/assets/aa/jvc android/app/src/main/assets/aa/hur
+          curl -fsSL https://raw.githubusercontent.com/opencardev/aasdk/main/cert/headunit.crt -o android/app/src/main/assets/aa/jvc/cert.pem
+          curl -fsSL https://raw.githubusercontent.com/opencardev/aasdk/main/cert/headunit.key -o android/app/src/main/assets/aa/jvc/key.pem
+          curl -fsSL https://raw.githubusercontent.com/andreknieriem/headunit-revived/master/app/src/main/res/raw/cert -o android/app/src/main/assets/aa/hur/cert.pem
+          curl -fsSL https://raw.githubusercontent.com/andreknieriem/headunit-revived/master/app/src/main/res/raw/privkey -o android/app/src/main/assets/aa/hur/key.pem
+          for f in \
+            android/app/src/main/assets/aa/jvc/cert.pem \
+            android/app/src/main/assets/aa/jvc/key.pem \
+            android/app/src/main/assets/aa/hur/cert.pem \
+            android/app/src/main/assets/aa/hur/key.pem; do
+            test -s "$f"
+            head -n 1 "$f" | grep -q "^-----BEGIN"
+          done
+
+      - name: Cache CI signing keystore
+        if: env.BUILD_TYPE == 'release'
+        uses: actions/cache@v4
+        with:
+          path: ~/.android-keys
+          key: headswap-ci-keystore-v1
+
+      - name: Prepare CI release keystore
+        if: env.BUILD_TYPE == 'release'
+        run: |
+          mkdir -p "$HOME/.android-keys"
+          KS="$HOME/.android-keys/headswap-ci.jks"
+          PROPS="$HOME/.android-keys/headswap-release.properties"
+          if [ ! -f "$KS" ]; then
+            keytool -genkeypair -v -keystore "$KS" -storetype PKCS12 \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -alias headswap -storepass headswapci -keypass headswapci \
+              -dname "CN=HeadSwap CI, OU=HeadSwap, O=Local, C=CN"
+          fi
+          printf 'storeFile=%s\nstorePassword=headswapci\nkeyAlias=headswap\nkeyPassword=headswapci\n' "$KS" > "$PROPS"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Test and build APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          if [ "$BUILD_TYPE" = "debug" ]; then
+            ./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon --stacktrace
+          else
+            ./gradlew :app:testReleaseUnitTest :app:assembleRelease --no-daemon --stacktrace
+          fi
+
+      - name: Verify APK required assets
+        run: |
+          APK="android/app/build/outputs/apk/$BUILD_TYPE/app-$BUILD_TYPE.apk"
+          test -f "$APK"
+          python3 - "$APK" <<'PY'
+          import sys, zipfile
+          apk = sys.argv[1]
+          required = [
+              "assets/aa/hur/cert.pem",
+              "assets/aa/hur/key.pem",
+              "assets/aa/jvc/cert.pem",
+              "assets/aa/jvc/key.pem",
+              "assets/logdiag_rules.json",
+          ]
+          with zipfile.ZipFile(apk) as z:
+              names = set(z.namelist())
+              for item in required:
+                  assert item in names, f"Missing required asset: {item}"
+                  data = z.read(item)
+                  assert len(data) > 0, f"Empty asset: {item}"
+                  if item.endswith(".pem"):
+                      assert data.startswith(b"-----BEGIN"), f"Invalid PEM header: {item}"
+          print(f"Verified APK {apk}: all required assets present")
+          PY
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: headswap-${{ env.BUILD_TYPE }}-apk
+          path: android/app/build/outputs/apk/${{ env.BUILD_TYPE }}/app-${{ env.BUILD_TYPE }}.apk
+          if-no-files-found: error
+
+      - name: Upload unit test reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-reports
+          path: android/app/build/reports/tests/
+          if-no-files-found: ignore

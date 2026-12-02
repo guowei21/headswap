@@ -90,6 +90,9 @@ internal class EmbedSlot(val name: String) {
     var dropped = 0
     val watchToken = Any()
     val fullscreenToken = Any()
+    val backToken = Any()
+    /** Счётчик запусков проверок после Back: устаревшие коллбэки не трогают свежий перезапуск/Back. */
+    var backSeq = 0
     val fullscreenTracker = FullscreenApp.Tracker()
     private var fullscreenValue by mutableStateOf(false)
     /** Приложение в окне в полноэкранном режиме ([FullscreenApp]): рейка спрятана. Пишется с рабочего потока. */
@@ -381,10 +384,13 @@ internal object EmbedHost {
             AppLog.i("EMBED ${slot.name}: Back handle=${slot.handle} pkg=${slot.pkg} статус=${slot.status} " +
                 "state=${slot.lastState} касаний отброшено=${slot.dropped}", false)
             if (slot.handle <= 0) {
+                cancelBackChecks(slot)
                 AppLog.i("EMBED ${slot.name}: окна нет, Back = на главный", false)
                 main.post(onClosed)
                 return@post
             }
+            cancelBackChecks(slot)
+            val seq = slot.backSeq
             slot.backAt = SystemClock.uptimeMillis()
             try {
                 cancelTouch(slot)
@@ -398,12 +404,25 @@ internal object EmbedHost {
                     return@post
                 }
             }
-            worker.postDelayed({ checkAfterBack(slot, 0, onClosed) }, TaskCheck.BACK_CHECKS[0])
+            scheduleBackCheck(slot, 0, seq, onClosed)
         }
     }
 
-    private fun checkAfterBack(slot: EmbedSlot, attempt: Int, onClosed: () -> Unit) {
+    private fun scheduleBackCheck(slot: EmbedSlot, attempt: Int, seq: Int, onClosed: () -> Unit) {
+        worker.postAtTime({ checkAfterBack(slot, attempt, seq, onClosed) }, slot.backToken,
+            SystemClock.uptimeMillis() + TaskCheck.BACK_CHECKS[attempt])
+    }
+
+    private fun cancelBackChecks(slot: EmbedSlot) {
+        slot.backSeq++
+        worker.removeCallbacksAndMessages(slot.backToken)
+        slot.backAt = 0L
+    }
+
+    private fun checkAfterBack(slot: EmbedSlot, attempt: Int, seq: Int, onClosed: () -> Unit) {
+        if (seq != slot.backSeq) return
         val state = queryState(slot, "back#$attempt", strict = true)
+        if (seq != slot.backSeq) return
         val last = attempt >= TaskCheck.BACK_CHECKS.size - 1
         when (TaskCheck.afterBack(state, last)) {
             TaskCheck.AfterBack.CLOSED -> {
@@ -415,14 +434,14 @@ internal object EmbedHost {
             }
             TaskCheck.AfterBack.STAYED_MORE -> {
                 slot.backAt = 0L // приложение приняло Back внутри себя, касания снова идут
-                worker.postDelayed({ checkAfterBack(slot, attempt + 1, onClosed) }, TaskCheck.BACK_CHECKS[attempt + 1])
+                scheduleBackCheck(slot, attempt + 1, seq, onClosed)
             }
             TaskCheck.AfterBack.STAYED -> {
                 slot.backAt = 0L
                 AppLog.i("EMBED ${slot.name}: после Back приложение осталось сверху", false)
             }
             TaskCheck.AfterBack.UNKNOWN_MORE ->
-                worker.postDelayed({ checkAfterBack(slot, attempt + 1, onClosed) }, TaskCheck.BACK_CHECKS[attempt + 1])
+                scheduleBackCheck(slot, attempt + 1, seq, onClosed)
             TaskCheck.AfterBack.UNKNOWN -> {
                 // узнать не удалось за 1,5 с: считаем, что приложение ушло из корня; следующий показ запустит его заново
                 AppLog.i("EMBED ${slot.name}: после Back состояние неизвестно (state=$state), считаю закрытым, возврат на главный", false)
@@ -668,7 +687,7 @@ internal object EmbedHost {
             slot.stale = false
             slot.seenTop = false
             slot.touchBlocked = false
-            slot.backAt = 0L
+            cancelBackChecks(slot)
         }
         slot.attempts = 0
         slot.createdAt = 0L
@@ -751,6 +770,7 @@ internal object EmbedHost {
         slot.geomW = 0
         slot.geomH = 0
         slot.geomDpi = 0
+        cancelBackChecks(slot)
         resetFullscreen(slot)
     }
 

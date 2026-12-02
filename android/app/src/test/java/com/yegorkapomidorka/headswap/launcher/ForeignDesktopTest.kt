@@ -5,6 +5,7 @@ import com.yegorkapomidorka.headswap.launcher.ForeignDesktop.Failed
 import com.yegorkapomidorka.headswap.launcher.ForeignDesktop.NavKey
 import com.yegorkapomidorka.headswap.launcher.ForeignDesktop.NavStep
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -46,8 +47,28 @@ class ForeignDesktopTest {
 
     @Test fun onlyALauncherThatNeverStartedTriggersTheRollback() {
         assertEquals(Failed.FALLBACK, ForeignDesktop.afterWindowFailed(trackedIsLauncher = true))
+        assertEquals(Failed.FALLBACK, ForeignDesktop.afterWindowFailed(trackedIsLauncher = true, everStarted = false))
+        assertEquals("a launcher that already reached READY retries instead of rolling back", Failed.RAISE_LAUNCHER,
+            ForeignDesktop.afterWindowFailed(trackedIsLauncher = true, everStarted = true))
         assertEquals("an app opened from Recents failed: the launcher comes back", Failed.RAISE_LAUNCHER,
             ForeignDesktop.afterWindowFailed(trackedIsLauncher = false))
+    }
+
+    @Test fun allowBackGuardsSpammedReadyAndPendingWindows() {
+        assertTrue(ForeignDesktop.allowBack(now = 1000L, lastBackAt = 0L, windowReady = true, backPending = false))
+        assertFalse("blocked while window is still starting",
+            ForeignDesktop.allowBack(now = 1000L, lastBackAt = 0L, windowReady = false, backPending = false))
+        assertFalse("blocked while prior Back check is pending",
+            ForeignDesktop.allowBack(now = 1000L, lastBackAt = 0L, windowReady = true, backPending = true))
+        assertFalse("debounced inside BACK_DEBOUNCE_MS",
+            ForeignDesktop.allowBack(now = 1200L, lastBackAt = 1000L, windowReady = true, backPending = false))
+        assertTrue("allowed again once debounce window elapses",
+            ForeignDesktop.allowBack(
+                now = 1000L + ForeignDesktop.BACK_DEBOUNCE_MS,
+                lastBackAt = 1000L,
+                windowReady = true,
+                backPending = false,
+            ))
     }
 
     @Test fun historyKeepsTheFreshestSnapshotFirstWithoutRepeats() {

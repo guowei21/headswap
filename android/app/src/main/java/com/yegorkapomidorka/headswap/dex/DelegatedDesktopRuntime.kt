@@ -21,7 +21,7 @@ internal class DelegatedDesktopRuntime(private val context: Context, private val
     private val displays = checkNotNull(context.getSystemService(DisplayManager::class.java))
     // TestApi input access is process-local. Only the instrumented main process may
     // set display/actionButton; this ordinary helper owns and releases the producers.
-    private val inputLeases = HashMap<Int, IBinder>() // Worker only, just like the display leases.
+    private val inputLeases = java.util.concurrent.ConcurrentHashMap<Int, IBinder>() // Worker mutates; lock-free readers query child tasks safely.
 
     // TRUSTED / DESTROY_CONTENT / SUPPORTS_TOUCH are permission-gated platform flags omitted by the public SDK IntDef.
     @SuppressLint("WrongConstant")

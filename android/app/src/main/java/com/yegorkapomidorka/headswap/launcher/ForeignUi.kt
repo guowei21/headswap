@@ -53,7 +53,10 @@ internal fun ForeignRoot() {
             EmbedHost.want(EmbedHost.app, appKey, rect?.width?.roundToInt() ?: 0, rect?.height?.roundToInt() ?: 0)
         }
         val status = EmbedHost.app.status
-        LaunchedEffect(status) { if (status == EmbedStatus.FAILED) ForeignActions.windowFailed() }
+        LaunchedEffect(status, appKey) {
+            if (status == EmbedStatus.READY && appKey != null) ForeignActions.onWindowReady(appKey)
+            if (status == EmbedStatus.FAILED) ForeignActions.windowFailed()
+        }
         Column(Modifier.fillMaxSize()) {
             Box(Modifier.weight(1f).fillMaxWidth().background(solid).onGloballyPositioned { model.areaRect = it.boundsInRoot() })
             ForeignBar()

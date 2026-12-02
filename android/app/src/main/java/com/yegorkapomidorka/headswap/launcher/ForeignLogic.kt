@@ -9,6 +9,8 @@ import com.yegorkapomidorka.headswap.desktop.DesktopAppCatalog
 internal object ForeignDesktop {
     /** Сколько пакетов помнит история сеанса. */
     const val HISTORY_MAX = 30
+    /** Пауза между ◀ в чужом лаунчере: не бьём Back в окно, которое ещё перезапускается. */
+    const val BACK_DEBOUNCE_MS = 350L
 
     enum class NavKey { BACK, HOME, RECENTS }
 
@@ -28,6 +30,10 @@ internal object ForeignDesktop {
         NavKey.RECENTS -> if (recentsOpen) NavStep.CLOSE_RECENTS else NavStep.OPEN_RECENTS
     }
 
+    /** Разрешить Back в чужое окно: оно уже готово, прошлый Back завершён и нет дребезга. */
+    fun allowBack(now: Long, lastBackAt: Long, windowReady: Boolean, backPending: Boolean): Boolean =
+        windowReady && !backPending && (lastBackAt <= 0L || now - lastBackAt !in 0 until BACK_DEBOUNCE_MS)
+
     /**
      * Действующий чужой лаунчер: выбор из настроек, пока его вход годен ([usable]) и откат не включён на этом же экране ГУ.
      * null - работает наш рабочий стол (лаунчер не выбран, пропал, отключён или откатили).
@@ -42,11 +48,12 @@ internal object ForeignDesktop {
     fun brokenKey(ref: AppRef, displayId: Int): String = "${ref.key}@$displayId"
 
     /**
-     * Откат на наш рабочий стол нужен, только если лаунчер не стартовал: окно ушло в FAILED, пока в нём лаунчер.
+     * Откат на наш рабочий стол нужен, только если лаунчер так ни разу и не открылся: окно ушло в FAILED до первого READY.
      * Упавший после запуска лаунчер не заменяем: ● и ◀ перезапускают его. FAILED у приложения из «Недавних» - не откат,
      * просто поднимаем лаунчер.
      */
-    fun afterWindowFailed(trackedIsLauncher: Boolean): Failed = if (trackedIsLauncher) Failed.FALLBACK else Failed.RAISE_LAUNCHER
+    fun afterWindowFailed(trackedIsLauncher: Boolean, everStarted: Boolean = false): Failed =
+        if (trackedIsLauncher && !everStarted) Failed.FALLBACK else Failed.RAISE_LAUNCHER
 
     enum class Failed { FALLBACK, RAISE_LAUNCHER }
 
